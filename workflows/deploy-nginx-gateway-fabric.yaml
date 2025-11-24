@@ -1,0 +1,175 @@
+name: Deploy NGINX Gateway Fabric
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Install or uninstall NGINX Gateway Fabric and shared Gateway
+        required: true
+        default: install
+        type: choice
+        options: [install, uninstall]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-nginx-gateway-fabric
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_VAR_compartment_ocid: ${{ secrets.TF_VAR_COMPARTMENT_OCID }}
+
+jobs:
+  deploy-ngf:
+    runs-on: ubuntu-latest
+    env:
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY_BASE64: ${{ secrets.OCI_PRIVATE_KEY_BASE64 }}
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_OBJECT_STORAGE_NAMESPACE: ${{ secrets.OCI_OBJECT_STORAGE_NAMESPACE }}
+      OCI_S3_ACCESS_KEY_ID: ${{ secrets.OCI_S3_ACCESS_KEY_ID }}
+      OCI_S3_SECRET_ACCESS_KEY: ${{ secrets.OCI_S3_SECRET_ACCESS_KEY }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout IaC repo
+        uses: actions/checkout@v4
+
+      - name: Terraform init & get cluster id
+        id: tf
+        uses: jrainer12/Reusable_GitHub_Actions/.github/actions/oci-terraform-init-oke@main
+        with:
+          backend_key: "oci-oke/terraform.tfstate"
+          terraform_version: "1.5.7"
+
+      - name: Validate cluster_id
+        run: |
+          set -euo pipefail
+          cid="${{ steps.tf.outputs.cluster_id }}"
+          if [ -z "$cid" ]; then
+            echo "❌ Error: cluster_id is empty from terraform output"
+            echo "Make sure the cluster has been deployed first using the main pipeline"
+            exit 1
+          fi
+          echo "Using cluster_id=$cid"
+
+      - name: Setup OCI / OKE / kubectl / Helm
+        uses: jrainer12/Reusable_GitHub_Actions/.github/actions/oci-oke-setup@main
+        with:
+          cluster_ocid: ${{ steps.tf.outputs.cluster_id }}
+
+      # ===================== INSTALL PATH =====================
+      - name: Ensure Gateway API CRDs (standard channel)
+        if: ${{ inputs.action == 'install' }}
+        run: |
+          set -euo pipefail
+          echo "📦 Ensuring Gateway API CRDs (standard v1.4.0)..."
+          kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.4.0/standard-install.yaml
+
+      - name: Install or upgrade NGINX Gateway Fabric
+        if: ${{ inputs.action == 'install' }}
+        run: |
+          set -euo pipefail
+          echo "📦 Installing / upgrading NGINX Gateway Fabric..."
+
+          if ! helm status nginx-gateway -n nginx-gateway >/dev/null 2>&1; then
+            echo "Helm release not found, installing..."
+            helm install nginx-gateway oci://ghcr.io/nginx/charts/nginx-gateway-fabric \
+              --namespace nginx-gateway \
+              --create-namespace
+          else
+            echo "Helm release exists, upgrading..."
+            helm upgrade nginx-gateway oci://ghcr.io/nginx/charts/nginx-gateway-fabric \
+              --namespace nginx-gateway
+          fi
+
+          echo "⏳ Waiting for NGINX Gateway Fabric deployment to be ready..."
+          kubectl wait --timeout=5m -n nginx-gateway \
+            deployment -l app.kubernetes.io/name=nginx-gateway-fabric \
+            --for=condition=Available
+
+      - name: Apply TLS Certificate for rainercloud.com
+        if: ${{ inputs.action == 'install' }}
+        run: |
+          set -euo pipefail
+          echo "📜 Applying Certificate for rainercloud.com..."
+          kubectl apply -f k8s/gateway/rainercloud-certificate.yaml
+
+          echo
+          echo "Current Certificates in nginx-gateway:"
+          kubectl get certificate -n nginx-gateway || true
+
+      - name: Apply shared Gateway
+        if: ${{ inputs.action == 'install' }}
+        run: |
+          set -euo pipefail
+          echo "📜 Applying shared Gateway..."
+
+          kubectl apply -f k8s/gateway/gateway.yaml
+
+          echo
+          echo "Current GatewayClasses:"
+          kubectl get gatewayclasses.gateway.networking.k8s.io
+
+          echo
+          echo "Current Gateways:"
+          kubectl get gateways.gateway.networking.k8s.io -A
+
+      - name: Wait for Gateway external IP
+        if: ${{ inputs.action == 'install' }}
+        run: |
+          set -euo pipefail
+
+          GATEWAY_NAME="public-gateway"
+          GATEWAY_NS="nginx-gateway"
+
+          echo "⏳ Waiting for Gateway $GATEWAY_NS/$GATEWAY_NAME to get an external IP..."
+
+          for i in {1..60}; do
+            ip=$(kubectl get gateway "$GATEWAY_NAME" -n "$GATEWAY_NS" -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || echo "")
+            if [ -n "$ip" ] && [ "$ip" != "null" ]; then
+              echo ""
+              echo "✅ Gateway is ready!"
+              echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+              echo "EXTERNAL-IP: $ip"
+              echo "Test HTTPS:  https://$ip"
+              echo "Or via DNS:  https://rainercloud.com (once A record is set)"
+              echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+              exit 0
+            fi
+            echo "Waiting for EXTERNAL-IP... (attempt $i/60)"
+            sleep 10
+          done
+
+          echo "⚠️ Timed out waiting for Gateway external IP"
+          kubectl get gateway "$GATEWAY_NAME" -n "$GATEWAY_NS" -o yaml || true
+          exit 1
+
+      # ===================== UNINSTALL PATH =====================
+      - name: Delete shared Gateway and Certificate
+        if: ${{ inputs.action == 'uninstall' }}
+        run: |
+          set -euo pipefail
+          echo "🧹 Deleting shared Gateway and Certificate (if present)..."
+
+          kubectl delete -f k8s/gateway/gateway.yaml --ignore-not-found=true || true
+          kubectl delete -f k8s/gateway/rainercloud-certificate.yaml --ignore-not-found=true || true
+
+      - name: Uninstall NGINX Gateway Fabric
+        if: ${{ inputs.action == 'uninstall' }}
+        run: |
+          set -euo pipefail
+          echo "🧹 Uninstalling NGINX Gateway Fabric Helm release..."
+          helm uninstall nginx-gateway -n nginx-gateway || echo "Helm release not found, may already be uninstalled"
+
+          echo "Deleting nginx-gateway namespace..."
+          kubectl delete namespace nginx-gateway --ignore-not-found=true || true
+
+          echo "✅ NGINX Gateway Fabric uninstalled"
